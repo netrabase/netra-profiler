@@ -260,6 +260,14 @@ class ODCSBuilder:
 
         return rules
 
+    @staticmethod
+    def _get_cardinality(metrics: ColumnMetrics) -> int | None:
+        """Returns exact `n_unique` if present, falling back to `approx_n_unique`."""
+        n_unique = metrics.get("n_unique")
+        if n_unique is not None:
+            return n_unique
+        return metrics.get("approx_n_unique")
+
     def _apply_primary_key_hint(
         self, property_entry: dict[str, Any], column_name: str, metrics: ColumnMetrics
     ) -> None:
@@ -272,7 +280,10 @@ class ODCSBuilder:
 
         uniqueness_threshold = self.config.get_rule("id_uniqueness_threshold", column_name)
         if uniqueness_threshold is not False and uniqueness_threshold is not None:
-            empirical_uniqueness = metrics.get("n_unique", 0) / max(self.row_count, 1)
+            n_unique = self._get_cardinality(metrics)
+            if n_unique is None:
+                return
+            empirical_uniqueness = n_unique / max(self.row_count, 1)
             if empirical_uniqueness >= uniqueness_threshold:
                 property_entry["__netra_pk_hint"] = True
 
@@ -287,7 +298,7 @@ class ODCSBuilder:
         if not is_string_type(column_type):
             return
 
-        n_unique = metrics.get("n_unique")
+        n_unique = self._get_cardinality(metrics)
         top_k = metrics.get("top_k", [])
         blank_count = metrics.get("blank_count") or 0
 
@@ -300,7 +311,7 @@ class ODCSBuilder:
             return bool(s.strip()) and "\n" not in s and len(s) <= MAX_ENUM_VALUE_LENGTH
 
         # Constant (n_unique == 1)
-        if n_unique == 1 and top_k and blank_count == 0:
+        if n_unique == 1 and len(top_k) == 1 and blank_count == 0:
             constant_value = top_k[0].get("value")
             if is_clean_category(constant_value):
                 self._constant_hints[column_id] = str(constant_value)
