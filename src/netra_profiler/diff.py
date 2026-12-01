@@ -7,7 +7,8 @@ access to the underlying raw data.
 """
 
 import datetime
-from typing import Any
+import time
+from typing import Any, TypeGuard
 
 from netra_profiler import __version__
 from netra_profiler.config import DiffConfig
@@ -19,6 +20,29 @@ from netra_profiler.types import (
 )
 
 DELTA_MESSAGE_THRESHOLD = 5.0
+
+
+def _is_real_number(value: Any) -> TypeGuard[int | float]:
+    """Returns True for int/float values, explicitly excluding booleans."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _format_shift_message(
+    label: str,
+    reference_value: int | float,
+    target_value: int | float,
+    delta: float,
+) -> str:
+    """Formats a shift message, using multipliers only when both values are positive."""
+    if delta == float("inf"):
+        return f"{label} shifted from 0 to {target_value}."
+
+    if delta >= DELTA_MESSAGE_THRESHOLD and reference_value > 0 and target_value > 0:
+        multiplier = target_value / reference_value
+        return f"{label} spiked by {multiplier:.1f}x (from {reference_value} to {target_value})."
+
+    direction = "increased" if target_value > reference_value else "decreased"
+    return f"{label} {direction} by {delta:.1%} (from {reference_value} to {target_value})."
 
 
 class DiffEngine:
@@ -49,6 +73,7 @@ class DiffEngine:
         self.target_columns: dict[str, ColumnMetrics] = self.target.get("columns", {})
 
         self.alerts: list[DiffAlert] = []
+        self.diff_warnings: list[str] = []
 
     def run(self) -> DiffReport:
         """
@@ -58,7 +83,14 @@ class DiffEngine:
             A strictly typed `DiffReport` containing all detected anomalies and metadata.
         """
 
-        start_time = datetime.datetime.now(datetime.UTC).timestamp()
+        self.alerts = []
+        self.diff_warnings = []
+
+        start_epoch = datetime.datetime.now(datetime.UTC).timestamp()
+        start_perf = time.perf_counter()
+
+        # Pre-flight: Check for low-memory mode mismatches or approximate metrics
+        self._check_execution_modes()
 
         # Layer 1: Structural Integrity
         self._check_schema_changes()
@@ -67,7 +99,8 @@ class DiffEngine:
         self._check_dataset_volume()
         self._check_column_metrics()
 
-        end_time = datetime.datetime.now(datetime.UTC).timestamp()
+        end_epoch = datetime.datetime.now(datetime.UTC).timestamp()
+        engine_time_seconds = round(time.perf_counter() - start_perf, 4)
 
         # Construct the final DiffReport
         report: DiffReport = {
@@ -76,12 +109,12 @@ class DiffEngine:
             "alerts": self.alerts,
             "_meta": {
                 "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
-                "execution_start_epoch": start_time,
-                "execution_end_epoch": end_time,
-                "engine_time_seconds": round(end_time - start_time, 4),
+                "execution_start_epoch": start_epoch,
+                "execution_end_epoch": end_epoch,
+                "engine_time_seconds": engine_time_seconds,
                 "profiler_version": __version__,
                 "config_source": "Loaded via CLI/API",
-                "diff_warnings": [],
+                "diff_warnings": self.diff_warnings,
                 "config_warnings": [],
                 "pipeline_context": None,  # Will be injected by the CLI orchestrator
             },
@@ -94,12 +127,7 @@ class DiffEngine:
         Safely calculates the absolute percentage difference between two scalars.
         """
 
-        if reference_value is None or target_value is None:
-            return None
-
-        if not isinstance(reference_value, (int, float)) or not isinstance(
-            target_value, (int, float)
-        ):
+        if not _is_real_number(reference_value) or not _is_real_number(target_value):
             return None
 
         # If both are exactly 0, there is 0% shift
@@ -110,6 +138,28 @@ class DiffEngine:
             return float("inf")
 
         return abs(target_value - reference_value) / abs(reference_value)
+
+    def _check_execution_modes(self) -> None:
+        """Records a warning when comparing profiles generated with `--low-memory`."""
+
+        reference_meta: dict[str, Any] = dict(self.reference.get("_meta", {}))
+        target_meta: dict[str, Any] = dict(self.target.get("_meta", {}))
+
+        reference_low_memory = bool(reference_meta.get("is_low_memory_run", False))
+        target_low_memory = bool(target_meta.get("is_low_memory_run", False))
+
+        if reference_low_memory != target_low_memory:
+            self.diff_warnings.append(
+                "Mode mismatch: one profile was generated with `--low-memory`. "
+                "CARDINALITY_SHIFT compares exact vs. HyperLogLog estimates, and "
+                "MEDIAN_SHIFT (p50) checks are skipped."
+            )
+        elif reference_low_memory and target_low_memory:
+            self.diff_warnings.append(
+                "Both profiles were generated with `--low-memory`. "
+                "CARDINALITY_SHIFT compares HyperLogLog estimates, and "
+                "MEDIAN_SHIFT (p50) checks are skipped."
+            )
 
     def _check_schema_changes(self) -> None:
         """
@@ -124,7 +174,7 @@ class DiffEngine:
 
         # 1. Dropped Columns
         if schema_level:
-            dropped_columns = reference_keys - target_keys
+            dropped_columns = sorted(reference_keys - target_keys)
             for column_name in dropped_columns:
                 self.alerts.append(
                     {
@@ -141,7 +191,7 @@ class DiffEngine:
 
         # 2. Added Columns
         if schema_level:
-            added_columns = target_keys - reference_keys
+            added_columns = sorted(target_keys - reference_keys)
             for column_name in added_columns:
                 self.alerts.append(
                     {
@@ -158,7 +208,7 @@ class DiffEngine:
 
         # 3. Data Type Mutations
         if type_level:
-            common_columns = reference_keys.intersection(target_keys)
+            common_columns = sorted(reference_keys.intersection(target_keys))
             for column_name in common_columns:
                 reference_type = self.reference_columns[column_name].get("data_type")
                 target_type = self.target_columns[column_name].get("data_type")
@@ -189,23 +239,7 @@ class DiffEngine:
         delta = self._calculate_delta_percentage(reference_rows, target_rows)
 
         if delta is not None and delta > threshold:
-            if delta == float("inf"):
-                message = f"Total row count shifted from 0 to {target_rows}."
-            elif (
-                delta >= DELTA_MESSAGE_THRESHOLD
-            ):  # If shift is 500% or greater, switch to multiplier
-                multiplier = target_rows / reference_rows
-                direction = "spiked" if target_rows > reference_rows else "plummeted"
-                message = (
-                    f"Total row count {direction} by {multiplier:.1f}x "
-                    f"(from {reference_rows} to {target_rows})."
-                )
-            else:
-                direction = "increased" if target_rows > reference_rows else "decreased"
-                message = (
-                    f"Total row count {direction} by {delta:.1%} "
-                    f"(from {reference_rows} to {target_rows})."
-                )
+            message = _format_shift_message("Total row count", reference_rows, target_rows, delta)
             self.alerts.append(
                 {
                     "column_name": "TABLE",
@@ -224,7 +258,10 @@ class DiffEngine:
         Evaluates completeness and scalar magnitude shifts for all columns
         that exist in both datasets.
         """
-        common_columns = set(self.reference_columns.keys()).intersection(self.target_columns.keys())
+
+        common_columns = sorted(
+            set(self.reference_columns.keys()).intersection(self.target_columns.keys())
+        )
 
         # We define the exact dictionary keys we want to test, and their corresponding config rules
         metric_checks = [
@@ -251,33 +288,16 @@ class DiffEngine:
                 target_value = target_metrics.get(metric_key)
 
                 # Explicitly guarantee these are numbers before executing math
-                if not isinstance(reference_value, (int, float)) or not isinstance(
-                    target_value, (int, float)
-                ):
+                if not _is_real_number(reference_value) or not _is_real_number(target_value):
                     continue
 
                 delta = self._calculate_delta_percentage(reference_value, target_value)
 
                 if delta is not None and delta > threshold:
                     metric_name = metric_key.replace("_", " ").title()
-
-                    if delta == float("inf"):
-                        message = f"{metric_name} shifted from 0 to {target_value}."
-                    elif (
-                        delta >= DELTA_MESSAGE_THRESHOLD
-                    ):  # If shift is 500% or greater, switch to multiplier
-                        multiplier = target_value / reference_value
-                        direction = "spiked" if target_value > reference_value else "plummeted"
-                        message = (
-                            f"{metric_name} {direction} by {multiplier:.1f}x "
-                            f"(from {reference_value} to {target_value})."
-                        )
-                    else:
-                        direction = "increased" if target_value > reference_value else "decreased"
-                        message = (
-                            f"{metric_name} {direction} by {delta:.1%} "
-                            f"(from {reference_value} to {target_value})."
-                        )
+                    message = _format_shift_message(
+                        metric_name, reference_value, target_value, delta
+                    )
                     self.alerts.append(
                         {
                             "column_name": column_name,

@@ -566,6 +566,7 @@ class Profiler:
                 "profiler_version": __version__,
                 "is_low_memory_run": self.low_memory,
                 "config_source": self.config_source,
+                "config_warnings": [],
                 "profiler_warnings": profiler_warnings,
                 "pipeline_context": None,
             },
